@@ -40,6 +40,8 @@ constexpr float ACTIVE_CLIP_GRACE_SEC = 4.0f; // Seconds after input before snow
 constexpr float PLOW_TRIGGER_WIN = 14.0f;     // Avg snow depth (px) to summon window plow
 constexpr float PLOW_TRIGGER_TB = 13.0f;      // Avg snow depth (px) to summon taskbar plow
 constexpr float MAX_SNOW_H = 24.0f;
+constexpr float MELT_HEIGHT_RATE = 2.2f;      // Base snowbank melt speed (px/sec) once active
+constexpr float MELT_BALL_RATE = 2.0f;        // Snowball/snowman radius shrink speed (px/sec)
 constexpr float GRAVITY = 900.0f;
 constexpr float PI_F = 3.14159265f;
 constexpr float STACK_MAX_ANGLE_RAD = 30.0f * PI_F / 180.0f; // +/- 30 deg from vertical Y-axis
@@ -337,9 +339,16 @@ struct WindowSurface {
         for (float h : heights) sum += h;
         return sum / static_cast<float>(heights.size());
     }
+    float MaxHeight() const {
+        float m = 0.0f;
+        for (float h : heights) {
+            if (h > m) m = h;
+        }
+        return m;
+    }
     bool HasSnow() const {
         for (float h : heights) {
-            if (h > 0.5f) return true;
+            if (h > 0.15f) return true;
         }
         return false;
     }
@@ -499,6 +508,8 @@ private:
     BlizzardIntensity intensity_ = BlizzardIntensity::Light;
     bool forceSnowfall_ = false;
     bool snowfallActive_ = false;
+    bool meltingActive_ = false;
+    float meltRamp_ = 0.0f;
     bool lastFrameHadContent_ = false;
     bool hasActiveWindowClip_ = false;
     RectFSim activeWindowClip_{};
@@ -561,6 +572,10 @@ private:
     void RefreshSnowfallActive(float globalIdle) {
         snowfallActive_ = forceSnowfall_ || (idleDelaySec_ == 0) ||
                           (globalIdle >= static_cast<float>(idleDelaySec_));
+        if (snowfallActive_) {
+            meltingActive_ = false;
+            meltRamp_ = 0.0f;
+        }
     }
 
     void ApplyIdleDelay(DWORD newSeconds) {
@@ -573,7 +588,6 @@ private:
         intensity_ = newLvl;
         SaveBlizzardIntensity(intensity_);
 
-        // Immediately adapt existing ambient flakes to the new weather intensity
         size_t target = TargetAmbientCount();
         size_t keptAmbient = 0;
         std::vector<Flake> adjusted;
@@ -899,7 +913,6 @@ private:
             f.r = RandRange(1.8f, 4.1f);
             f.depositAmt = 2.6f;
         } else {
-            // Severe blizzard: strong blowing crosswind + dense flakes from top & upwind edge
             bool spawnLeft = !randomY && (RandRange(0.0f, 1.0f) < 0.50f);
             if (spawnLeft) {
                 f.x = RandRange(-24.0f, -2.0f);
@@ -1099,7 +1112,6 @@ private:
             }
         }
 
-        // Closed, minimized, or occluded windows spill snow & drop snowballs/snowmen
         for (auto it = surfaces_.begin(); it != surfaces_.end(); ) {
             if (activeSet.find(it->first) == activeSet.end()) {
                 SpillWindowSnow(it->second, 0.0f, 15.0f);
@@ -1186,6 +1198,8 @@ private:
         penguins_.clear();
         dust_.clear();
         flakes_.clear();
+        meltingActive_ = false;
+        meltRamp_ = 0.0f;
     }
 
     // --- Dynamic Click-Through Hit Test ---
@@ -1286,7 +1300,7 @@ private:
         if (childIdx >= 0 && !dead[childIdx]) {
             auto& head = snowballs_[childIdx];
             head.x = b.x;
-            head.y = b.y - (b.r + head.r - 3.0f);
+            head.y = b.y - std::max(1.0f, b.r + head.r - 3.0f);
             BurstIntoSnowdust(head);
             dead[childIdx] = true;
         }
@@ -1364,19 +1378,91 @@ private:
                 if (s.heights[i] > maxH) {
                     float overflow = s.heights[i] - maxH;
                     s.heights[i] = maxH;
-                    if (overflow > 0.15f) {
+                    if (snowfallActive_ && overflow > 0.15f) {
                         int sideDir = (localX < s.rect.w * 0.5f) ? -1 : 1;
                         float worldX = s.rect.Left() + localX;
                         float worldY = s.rect.Top() + CornerDropAt(s, localX) - maxH;
                         SpawnCornerSlideDust(worldX, worldY, sideDir, (overflow > 0.8f) ? 2 : 1);
                     }
-                } else if (s.heights[i] > 1.8f && RandRange(0.0f, 1.0f) < 0.04f) {
+                } else if (snowfallActive_ && s.heights[i] > 1.8f && RandRange(0.0f, 1.0f) < 0.04f) {
                     int sideDir = (localX < s.rect.w * 0.5f) ? -1 : 1;
                     float worldX = s.rect.Left() + localX;
                     float worldY = s.rect.Top() + CornerDropAt(s, localX) - s.heights[i] * 0.5f;
                     s.heights[i] = std::max(0.0f, s.heights[i] - 0.12f);
                     SpawnCornerSlideDust(worldX, worldY, sideDir, 1);
                 }
+            }
+        }
+    }
+
+    // Gently melts accumulated snowbanks & snowballs once the user is active and all flakes/dust have settled
+    void UpdateMelting(float dt) {
+        if (snowfallActive_ || !flakes_.empty() || !dust_.empty()) {
+            meltingActive_ = false;
+            meltRamp_ = 0.0f;
+            return;
+        }
+
+        bool hasSnowToMelt = !snowballs_.empty();
+        if (!hasSnowToMelt) {
+            for (const auto& [_, s] : surfaces_) {
+                if (s.HasSnow()) {
+                    hasSnowToMelt = true;
+                    break;
+                }
+            }
+        }
+        if (!hasSnowToMelt) {
+            meltingActive_ = false;
+            meltRamp_ = 0.0f;
+            return;
+        }
+
+        meltingActive_ = true;
+        meltRamp_ = std::min(1.0f, meltRamp_ + dt * 0.75f);
+
+        // 1. Melt taskbar and window snowbanks organically
+        for (auto& [_, s] : surfaces_) {
+            if (!s.HasSnow()) continue;
+            for (size_t i = 0; i < s.heights.size(); ++i) {
+                float& h = s.heights[i];
+                if (h > 0.0f) {
+                    float wave = 0.85f + 0.30f * std::sin(static_cast<float>(i) * 0.37f + elapsedSec_ * 0.4f);
+                    float rate = (MELT_HEIGHT_RATE + h * 0.10f) * wave * meltRamp_;
+                    h = std::max(0.0f, h - rate * dt);
+                    if (h < 0.12f) h = 0.0f;
+                }
+            }
+        }
+
+        // 2. Melt snowballs & snowmen smoothly downward into the surface
+        if (!snowballs_.empty()) {
+            std::vector<bool> melted(snowballs_.size(), false);
+            bool anyMelted = false;
+            for (size_t i = 0; i < snowballs_.size(); ++i) {
+                auto& b = snowballs_[i];
+                if (b.grabbed || b.collapsing) continue;
+                float dr = MELT_BALL_RATE * meltRamp_ * dt;
+                b.r -= dr;
+                if (b.resting && b.stackedOnId < 0) {
+                    b.y += dr;
+                }
+                if (b.stackedOnId >= 0 && b.r < 10.0f) {
+                    b.snowmanReveal = std::min(b.snowmanReveal, std::clamp((b.r - 4.0f) / 6.0f, 0.0f, 1.0f));
+                }
+                if (b.r <= 2.5f) {
+                    melted[i] = true;
+                    anyMelted = true;
+                }
+            }
+            if (anyMelted) {
+                std::vector<Snowball> kept;
+                kept.reserve(snowballs_.size());
+                for (size_t i = 0; i < snowballs_.size(); ++i) {
+                    if (!melted[i]) kept.push_back(snowballs_[i]);
+                }
+                snowballs_.swap(kept);
+                if (FindBallIndexById(draggedBallId_) < 0) draggedBallId_ = -1;
             }
         }
     }
@@ -1416,6 +1502,7 @@ private:
         }
 
         UpdateDust(dt);
+        UpdateMelting(dt);
         UpdatePlows(dt);
         UpdatePenguins(dt);
         UpdateSnowballs(dt);
@@ -1449,7 +1536,6 @@ private:
             ambientSpawnAccum_ = 0.0f;
         }
 
-        // Dynamic gusts for Moderate & Severe blizzards
         float gustModerate = 68.0f + std::sin(elapsedSec_ * 0.9f) * 24.0f;
         float gustSevere = 185.0f + std::sin(elapsedSec_ * 0.8f) * 55.0f + std::sin(elapsedSec_ * 2.1f) * 20.0f;
 
@@ -1532,6 +1618,9 @@ private:
         }
         flakes_.swap(next);
 
+        // Don't dispatch new auto-plows once the user is back and snow is settling/melting
+        if (!snowfallActive_) return;
+
         bool hasTbPlow = false;
         bool hasWinPlow = false;
         for (const auto& p : plows_) {
@@ -1603,18 +1692,20 @@ private:
                     float sh = tb.heights[idx];
                     if (sh > 2.0f) {
                         pg.y = static_cast<float>(height_) - std::min(5.0f, sh * 0.30f);
-                        pg.dustTimer -= dt;
-                        if (pg.dustTimer <= 0.0f && dust_.size() < 260) {
-                            pg.dustTimer = RandRange(0.28f, 0.55f);
-                            float life = RandRange(0.35f, 0.65f);
-                            dust_.push_back({
-                                pg.x - pg.dir * 4.0f,
-                                pg.y - 2.0f,
-                                -pg.dir * RandRange(12.0f, 30.0f),
-                                -RandRange(22.0f, 48.0f),
-                                RandRange(1.2f, 2.2f),
-                                life, life, false
-                            });
+                        if (snowfallActive_) {
+                            pg.dustTimer -= dt;
+                            if (pg.dustTimer <= 0.0f && dust_.size() < 260) {
+                                pg.dustTimer = RandRange(0.28f, 0.55f);
+                                float life = RandRange(0.35f, 0.65f);
+                                dust_.push_back({
+                                    pg.x - pg.dir * 4.0f,
+                                    pg.y - 2.0f,
+                                    -pg.dir * RandRange(12.0f, 30.0f),
+                                    -RandRange(22.0f, 48.0f),
+                                    RandRange(1.2f, 2.2f),
+                                    life, life, false
+                                });
+                            }
                         }
                     }
                 }
@@ -1759,7 +1850,6 @@ private:
             if (dead[i] || b.grabbed) continue;
             if (b.stackedOnId >= 0 && !b.collapsing) continue;
 
-            // Detect if a snowball rolled off or lost the app window underneath it
             if (b.restingHwnd != nullptr && b.restingHwnd != TASKBAR_KEY) {
                 auto rit = surfaces_.find(b.restingHwnd);
                 bool stillOnWin = (rit != surfaces_.end() &&
@@ -1819,7 +1909,6 @@ private:
                 }
             }
 
-            // Swept surface collision so fast falls never tunnel past lower windows or the taskbar
             for (HWND h : zOrder_) {
                 auto it = surfaces_.find(h);
                 if (it == surfaces_.end()) continue;
@@ -1828,14 +1917,12 @@ private:
                     float sy = s.rect.Top();
                     if (b.vy >= 0.0f && prevBottom <= sy + 12.0f && (b.y + b.r) >= sy - 6.0f) {
                         if (s.isTaskbar && b.fellFromWindow) {
-                            // Fell from an app window onto the taskbar -> shatter into snowdust!
                             b.y = sy - b.r;
                             DestroyBallOrSnowmanIntoDust(i, dead);
                         } else if (!b.fellFromWindow && std::hypot(b.vx, b.vy) > 540.0f) {
                             SplatSnowball(b);
                             dead[i] = true;
                         } else {
-                            // Landed intact (including window-to-window drops!)
                             b.y = sy - b.r;
                             b.vy = (std::abs(b.vy) > 90.0f) ? -b.vy * 0.22f : 0.0f;
                             b.resting = (b.vy == 0.0f);
@@ -1878,7 +1965,7 @@ private:
             }
 
             const auto& body = snowballs_[pIdx];
-            float nestDist = body.r + head.r - 3.0f;
+            float nestDist = std::max(1.0f, body.r + head.r - 3.0f);
 
             if (head.aligning) {
                 head.alignAngle *= std::exp(-9.5f * dt);
@@ -1897,7 +1984,7 @@ private:
             head.fellFromWindow = body.fellFromWindow;
             head.stackLevel = 1;
 
-            if (std::abs(head.alignAngle) < 0.25f) {
+            if (!meltingActive_ && std::abs(head.alignAngle) < 0.25f) {
                 head.snowmanReveal = std::min(1.0f, head.snowmanReveal + dt * 4.5f);
             }
         }
@@ -2243,25 +2330,32 @@ private:
         Graphics g(memDC_);
         g.SetCompositingMode(CompositingModeSourceOver);
 
-        // 1. Window & taskbar snowbanks (curved to hug Windows 11 rounded corners)
+        // 1. Window & taskbar snowbanks (curved to hug Windows 11 rounded corners + smooth melt fade)
         g.SetSmoothingMode(SmoothingModeAntiAlias);
-        SolidBrush snowBr(Color(244, 246, 251, 255));
         for (auto it = zOrder_.rbegin(); it != zOrder_.rend(); ++it) {
             auto sit = surfaces_.find(*it);
             if (sit == surfaces_.end()) continue;
             const auto& s = sit->second;
+            float maxH = s.MaxHeight();
+            if (maxH <= 0.15f) continue;
+
+            BYTE snowAlpha = (meltingActive_ && maxH < 3.5f)
+                ? static_cast<BYTE>(244.0f * std::clamp(maxH / 3.5f, 0.0f, 1.0f))
+                : 244;
+            SolidBrush snowBr(Color(snowAlpha, 246, 251, 255));
+
             float yBase = s.rect.Top();
             float x0 = s.rect.Left();
             size_t n = s.heights.size();
             size_t i = 0;
             while (i < n) {
-                if (s.heights[i] > 0.35f) {
+                if (s.heights[i] > 0.15f) {
                     size_t iStart = i;
                     polyBuf_.clear();
                     float startLX = static_cast<float>(iStart * BUCKET_W);
                     polyBuf_.push_back({ x0 + startLX, yBase + CornerDropAt(s, startLX) });
 
-                    while (i < n && s.heights[i] > 0.35f) {
+                    while (i < n && s.heights[i] > 0.15f) {
                         float midLX = (static_cast<float>(i) + 0.5f) * BUCKET_W;
                         polyBuf_.push_back({ x0 + midLX, yBase + CornerDropAt(s, midLX) - s.heights[i] });
                         ++i;
@@ -2297,8 +2391,6 @@ private:
         // 4. Snowballs & complete 2-ball snowmen
         if (!snowballs_.empty()) {
             g.SetSmoothingMode(SmoothingModeAntiAlias);
-            Pen ballRim(Color(225, 180, 212, 238), 1.4f);
-            SolidBrush ballFill(Color(250, 249, 253, 255));
 
             for (const auto& b : snowballs_) {
                 if (b.collapsing || b.stackedOnId >= 0) continue;
@@ -2313,6 +2405,9 @@ private:
                 for (const auto& b : snowballs_) {
                     bool isHead = (b.stackedOnId >= 0);
                     if ((pass == 0 && isHead) || (pass == 1 && !isHead)) continue;
+                    float fade = (b.r < 6.0f) ? std::clamp((b.r - 2.0f) / 4.0f, 0.0f, 1.0f) : 1.0f;
+                    Pen ballRim(Color(static_cast<BYTE>(225.0f * fade), 180, 212, 238), 1.4f);
+                    SolidBrush ballFill(Color(static_cast<BYTE>(250.0f * fade), 249, 253, 255));
                     g.FillEllipse(&ballFill, b.x - b.r, b.y - b.r, b.r * 2.0f, b.r * 2.0f);
                     g.DrawEllipse(&ballRim, b.x - b.r, b.y - b.r, b.r * 2.0f, b.r * 2.0f);
                 }
@@ -2512,7 +2607,7 @@ private:
         SetForegroundWindow(hwnd_);
         UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
         PostMessageW(hwnd_, WM_NULL, 0, 0);
-        DestroyMenu(menu); // Also destroys submenus
+        DestroyMenu(menu);
 
         switch (cmd) {
         case ID_IDLE_0: ApplyIdleDelay(0); break;
