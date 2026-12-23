@@ -40,3 +40,4 @@ Thumbs.db
 Desktop.ini
 .venv/
 __pycache__/
+*.zip

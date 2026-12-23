@@ -39,12 +39,16 @@ constexpr float WINDOW_IDLE_SEC = 4.0f;       // Idle time before a window gathe
 constexpr float ACTIVE_CLIP_GRACE_SEC = 4.0f; // Seconds after input before snow crosses active window
 constexpr float PLOW_TRIGGER_WIN = 14.0f;     // Avg snow depth (px) to summon window plow
 constexpr float PLOW_TRIGGER_TB = 13.0f;      // Avg snow depth (px) to summon taskbar plow
-constexpr float MAX_SNOW_H = 24.0f;
+constexpr float MAX_SNOW_H = 26.0f;
+constexpr BYTE SNOW_R = 226, SNOW_G = 228, SNOW_B = 246; // Snow colour
+constexpr float MAX_MOUND_H = 70.0f;           // Height limit for a collapsed-snowman mound
 constexpr float MELT_HEIGHT_RATE = 2.2f;      // Base snowbank melt speed (px/sec) once active
 constexpr float MELT_BALL_RATE = 2.0f;        // Snowball/snowman radius shrink speed (px/sec)
 constexpr float GRAVITY = 900.0f;
 constexpr float PI_F = 3.14159265f;
 constexpr float STACK_MAX_ANGLE_RAD = 30.0f * PI_F / 180.0f; // +/- 30 deg from vertical Y-axis
+constexpr float MIN_ROLL_RADIUS = 8.5f;
+constexpr float MAX_ROLL_RADIUS = 24.0f;
 
 constexpr UINT WM_TRAYICON = WM_APP + 1;
 constexpr UINT_PTR TIMER_TICK = 1;
@@ -98,6 +102,26 @@ const wchar_t* IntensityLabel(BlizzardIntensity lvl) {
     case BlizzardIntensity::Light:
     default:                          return L"Light";
     }
+}
+
+// --- Easing Helpers ---
+float SmoothStep(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+float EaseOutCubic(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    float u = 1.0f - t;
+    return 1.0f - u * u * u;
+}
+
+float EaseOutBack(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    constexpr float c1 = 1.70158f;
+    constexpr float c3 = c1 + 1.0f;
+    float u = t - 1.0f;
+    return 1.0f + c3 * u * u * u + c1 * u * u;
 }
 
 // --- Fast RNG ---
@@ -386,18 +410,66 @@ struct SnowPlow {
 
 struct Snowball {
     int id = 0;
-    float x = 0, y = 0, vx = 0, vy = 0, r = 15.0f;
+    float x = 0, y = 0, vx = 0, vy = 0;
+    float r = 14.0f;
+    float targetR = 14.0f;       // Smoothly interpolated when rolling & growing
+    float rollAngle = 0.0f;      // Visual rotation angle while rolling
+    bool rollingOnSnow = false;  // True while actively rolling along a snowbank
+    float rollDustAccum = 0.0f;
+
+    // Soft squash-and-stretch spring on landing/stacking
+    float squash = 0.0f;
+    float squashVel = 0.0f;
+
     bool grabbed = false;
     bool resting = false;
     HWND restingHwnd = nullptr;  // Last surface this snowball rested on
     bool fellFromWindow = false; // True when detached from an app window -> collapses on taskbar impact
-    int stackLevel = 0;          // 0 = standalone / snowman body, 1 = snowman head
-    int stackedOnId = -1;        // ID of lower body snowball when stacked
+
+    // Stack chain (0 = base, 1 = middle / 2-ball head, 2 = 3-ball head)
+    int stackLevel = 0;
+    int stackedOnId = -1;
     bool aligning = false;
     float alignAngle = 0.0f;     // Signed angle (rad) from vertical Y-axis
-    float snowmanReveal = 0.0f;  // 0..1 smooth fade-in of hat/scarf/face/arms
-    bool collapsing = false;     // True while toppling into snowdust
-    float collapseTimer = 0.0f;
+
+    // Smooth animated snowman features & cursor tracking
+    float faceReveal = 0.0f;     // Eyes + carrot + arms fade-in (2-ball & 3-ball head)
+    float scarfHatReveal = 0.0f; // Scarf + top hat fade/drop-in (3-ball head only)
+    float oldFaceFade = 0.0f;    // Smooth fade-out on middle ball when promoted from 2 -> 3 balls
+    float lookX = 0.25f;         // Smooth cursor gaze [-1..1]
+    float lookY = 0.0f;          // Smooth cursor gaze [-0.75..0.75]
+
+    // Occasional friendly wave animation (stored on the snowman's current head)
+    float waveCooldown = 3.2f;
+    float waveTimer = 0.0f;      // > 0 while waving
+    int waveSide = 1;            // 1 = right arm, -1 = left arm
+    bool cursorNear = false;     // Wave once when the cursor comes close
+    float alignDist = 0.0f;      // Eases from contact distance to nested distance
+};
+
+// Smooth slumping snow-mound + sinking accessories collapse (4th-ball stack & taskbar impact)
+struct CollapseBallSnap {
+    float startX = 0, startY = 0, r = 14.0f;
+    float driftX = 0;
+};
+
+struct SnowmanCollapse {
+    float baseX = 0, baseY = 0;
+    HWND targetSurface = nullptr;
+    float elapsed = 0.0f;
+    float duration = 0.65f;
+    float depositedFrac = 0.0f;
+    float moundMaxHeight = 26.0f;
+    float moundHalfWidth = 42.0f;
+    float puffAccum = 0.0f;
+
+    bool hadFace = false;
+    bool hadScarfHat = false;
+    float accStartX = 0, accStartY = 0, accR = 14.0f;
+    float lookX = 0.2f, lookY = 0.0f;
+    float tiltDir = 1.0f;
+
+    std::vector<CollapseBallSnap> balls;
 };
 
 struct SantaSleigh {
@@ -407,7 +479,7 @@ struct SantaSleigh {
 
 struct Penguin {
     float x = 0, y = 0;
-    int dir = 1;           // 1 = left-to-right, -1 = right-to-left
+    int dir = 1;
     float speed = 34.0f;
     float scale = 1.0f;
     float waddlePhase = 0.0f;
@@ -456,7 +528,7 @@ public:
 
         InitBuffers();
         CreateTrayIcon();
-        RenderFrame(); // Present initial clean transparent frame
+        RenderFrame();
 
         QueryPerformanceFrequency(&qpcFreq_);
         QueryPerformanceCounter(&lastTick_);
@@ -502,6 +574,8 @@ private:
 
     // State
     bool clickThrough_ = true;
+    UINT frameMs_ = 33;
+    ULONGLONG lastMoveTick_ = 0;
     bool paused_ = false;
     bool ecoMode_ = false;
     DWORD idleDelaySec_ = DEFAULT_IDLE_SEC;
@@ -521,6 +595,7 @@ private:
     std::vector<Sparkle> sparkles_;
     std::vector<SnowPlow> plows_;
     std::vector<Snowball> snowballs_;
+    std::vector<SnowmanCollapse> collapses_;
     std::vector<Penguin> penguins_;
     int nextBallId_ = 1;
     SantaSleigh santa_;
@@ -540,7 +615,10 @@ private:
 
     std::vector<PointF> polyBuf_;
 
-    UINT TargetFrameMs() const { return ecoMode_ ? 50 : 33; } // 20 FPS eco / 30 FPS normal
+    UINT TargetFrameMs() const {   // 20 FPS eco / 30 FPS idle / ~60 FPS with snowballs
+        if (ecoMode_) return 50;
+        return (snowballs_.empty() && collapses_.empty()) ? 33 : 15;
+    }
 
     size_t TargetAmbientCount() const {
         switch (intensity_) {
@@ -830,7 +908,7 @@ private:
     }
 
     void SpawnCornerSlideDust(float x, float y, int sideDir, int count) {
-        for (int i = 0; i < count && dust_.size() < 260; ++i) {
+        for (int i = 0; i < count && dust_.size() < 280; ++i) {
             float life = RandRange(0.45f, 1.05f);
             dust_.push_back({
                 x + RandRange(-1.5f, 1.5f),
@@ -845,7 +923,7 @@ private:
         }
     }
 
-    // --- Snowball Lookup & Fall Tracking Helpers ---
+    // --- Snowball Stack Chain Lookup Helpers ---
     int FindBallIndexById(int id) const {
         if (id < 0) return -1;
         for (size_t i = 0; i < snowballs_.size(); ++i) {
@@ -857,31 +935,53 @@ private:
     int FindStackedChildIndex(int parentId) const {
         if (parentId < 0) return -1;
         for (size_t i = 0; i < snowballs_.size(); ++i) {
-            if (snowballs_[i].stackedOnId == parentId && !snowballs_[i].collapsing) {
+            if (snowballs_[i].stackedOnId == parentId) {
                 return static_cast<int>(i);
             }
         }
         return -1;
     }
 
-    bool IsPartOfSnowman(int idx) const {
-        if (idx < 0 || idx >= static_cast<int>(snowballs_.size())) return false;
-        const auto& b = snowballs_[idx];
-        if (b.collapsing) return false;
-        return (b.stackedOnId >= 0) || (FindStackedChildIndex(b.id) >= 0);
+    int GetStackBaseIndex(int idx) const {
+        if (idx < 0 || idx >= static_cast<int>(snowballs_.size())) return -1;
+        int cur = idx;
+        for (int guard = 0; guard < 5; ++guard) {
+            int pId = snowballs_[cur].stackedOnId;
+            if (pId < 0) break;
+            int pIdx = FindBallIndexById(pId);
+            if (pIdx < 0) break;
+            cur = pIdx;
+        }
+        return cur;
+    }
+
+    std::vector<int> GetStackChainFromIndex(int anyIdx) const {
+        std::vector<int> chain;
+        int baseIdx = GetStackBaseIndex(anyIdx);
+        if (baseIdx < 0) return chain;
+        int cur = baseIdx;
+        for (int guard = 0; guard < 5 && cur >= 0; ++guard) {
+            chain.push_back(cur);
+            cur = FindStackedChildIndex(snowballs_[cur].id);
+        }
+        return chain;
+    }
+
+    bool AreInSameStack(int idxA, int idxB) const {
+        return GetStackBaseIndex(idxA) == GetStackBaseIndex(idxB);
     }
 
     void MarkBallsOnWindowAsFalling(HWND windowHwnd) {
         if (!windowHwnd || windowHwnd == TASKBAR_KEY) return;
-        for (auto& b : snowballs_) {
-            if (b.grabbed || b.collapsing) continue;
+        for (size_t i = 0; i < snowballs_.size(); ++i) {
+            auto& b = snowballs_[i];
+            if (b.grabbed || b.stackedOnId >= 0) continue;
             if (b.restingHwnd == windowHwnd) {
-                b.fellFromWindow = true;
-                b.restingHwnd = nullptr;
-                b.resting = false;
-                int childIdx = FindStackedChildIndex(b.id);
-                if (childIdx >= 0) {
-                    snowballs_[childIdx].fellFromWindow = true;
+                auto chain = GetStackChainFromIndex(static_cast<int>(i));
+                for (int ci : chain) {
+                    snowballs_[ci].fellFromWindow = true;
+                    snowballs_[ci].restingHwnd = nullptr;
+                    snowballs_[ci].resting = false;
                 }
             }
         }
@@ -1194,6 +1294,7 @@ private:
     void ClearAllSnow() {
         for (auto& [_, s] : surfaces_) std::fill(s.heights.begin(), s.heights.end(), 0.0f);
         snowballs_.clear();
+        collapses_.clear();
         plows_.clear();
         penguins_.clear();
         dust_.clear();
@@ -1219,7 +1320,6 @@ private:
         float my = static_cast<float>(pt.y - workArea_.top);
 
         for (const auto& b : snowballs_) {
-            if (b.collapsing) continue;
             if (std::hypot(mx - b.x, my - b.y) <= b.r + 8.0f) {
                 SetClickThrough(false);
                 return;
@@ -1229,7 +1329,7 @@ private:
             if (mx >= s.rect.Left() && mx <= s.rect.Right() &&
                 my >= s.rect.Top() - MAX_SNOW_H - 6.0f && my <= s.rect.Top() + 8.0f) {
                 int idx = static_cast<int>((mx - s.rect.Left()) / BUCKET_W);
-                if (idx >= 0 && idx < static_cast<int>(s.heights.size()) && s.heights[idx] >= 4.0f) {
+                if (idx >= 0 && idx < static_cast<int>(s.heights.size()) && s.heights[idx] >= 3.0f) {
                     SetClickThrough(false);
                     return;
                 }
@@ -1238,7 +1338,7 @@ private:
         SetClickThrough(true);
     }
 
-    // --- Snowball Splat, Snowdust & Collapse ---
+    // --- Smooth Snowman Collapse-to-Mound & Snowdust ---
     void SplatSnowball(const Snowball& b) {
         size_t maxFlakes = MaxFlakeCount();
         for (int i = 0; i < 12 && flakes_.size() < maxFlakes; ++i) {
@@ -1257,93 +1357,142 @@ private:
         }
     }
 
-    void BurstIntoSnowdust(const Snowball& b) {
-        for (int i = 0; i < 24 && dust_.size() < 260; ++i) {
-            float ang = RandRange(0.0f, 2.0f * PI_F);
-            float spd = RandRange(35.0f, 195.0f);
-            float life = RandRange(0.55f, 1.25f);
+    void StartSmoothCollapse(const std::vector<int>& ballIndices, HWND targetSurface, float surfaceY, std::vector<bool>& dead) {
+        if (ballIndices.empty()) return;
+
+        SnowmanCollapse col;
+        col.targetSurface = targetSurface;
+        col.baseY = surfaceY;
+        col.tiltDir = (RandInt(0, 1) == 0) ? 1.0f : -1.0f;
+
+        float sumX = 0.0f;
+        float totalArea = 0.0f;
+        int highestIdx = -1;
+        float minY = 1e9f;
+
+        for (int idx : ballIndices) {
+            if (idx < 0 || idx >= static_cast<int>(snowballs_.size()) || dead[idx]) continue;
+            const auto& b = snowballs_[idx];
+            dead[idx] = true;
+            sumX += b.x;
+            totalArea += b.r * b.r;
+            col.balls.push_back({ b.x, b.y, b.r, RandRange(-14.0f, 14.0f) });
+            if (b.y < minY && (b.faceReveal > 0.1f || b.scarfHatReveal > 0.1f)) {
+                minY = b.y;
+                highestIdx = idx;
+            }
+        }
+        if (col.balls.empty()) return;
+
+        col.baseX = sumX / static_cast<float>(col.balls.size());
+        col.moundMaxHeight = std::clamp(std::sqrt(totalArea) * 1.35f, 14.0f, MAX_MOUND_H);
+        col.moundHalfWidth = std::clamp(std::sqrt(totalArea) * 3.4f, 36.0f, 120.0f);
+
+        if (highestIdx >= 0) {
+            const auto& hb = snowballs_[highestIdx];
+            col.hadFace = hb.faceReveal > 0.1f;
+            col.hadScarfHat = hb.scarfHatReveal > 0.1f;
+            col.accStartX = hb.x;
+            col.accStartY = hb.y;
+            col.accR = hb.r;
+            col.lookX = hb.lookX;
+            col.lookY = hb.lookY;
+        }
+
+        // Initial gentle lateral snowdust burst (just like the reference clip!)
+        for (int i = 0; i < 18 && dust_.size() < 280; ++i) {
+            float side = (i % 2 == 0) ? 1.0f : -1.0f;
+            float life = RandRange(0.45f, 0.95f);
             dust_.push_back({
-                b.x + RandRange(-b.r * 0.45f, b.r * 0.45f),
-                b.y + RandRange(-b.r * 0.45f, b.r * 0.45f),
-                std::cos(ang) * spd,
-                std::sin(ang) * spd - RandRange(25.0f, 80.0f),
-                RandRange(1.4f, 3.6f),
+                col.baseX + side * RandRange(8.0f, col.moundHalfWidth * 0.65f),
+                col.baseY - RandRange(4.0f, col.moundMaxHeight * 1.15f),
+                side * RandRange(35.0f, 115.0f),
+                -RandRange(25.0f, 95.0f),
+                RandRange(1.4f, 3.2f),
                 life,
                 life,
                 RandInt(0, 2) == 0
             });
         }
-        size_t maxFlakes = MaxFlakeCount();
-        for (int i = 0; i < 6 && flakes_.size() < maxFlakes; ++i) {
-            float ang = RandRange(0.0f, 2.0f * PI_F);
-            float spd = RandRange(45.0f, 140.0f);
-            Flake f;
-            f.x = b.x;
-            f.y = b.y;
-            f.vx = std::cos(ang) * spd;
-            f.vy = std::sin(ang) * spd - 40.0f;
-            f.r = RandRange(1.8f, 3.2f);
-            f.ambient = false;
-            f.canDeposit = true;
-            f.depositAmt = 1.4f;
-            flakes_.push_back(f);
+
+        for (int i = 0; i < 16 && dust_.size() < 280; ++i) {
+            float side = (i % 2 == 0) ? 1.0f : -1.0f;
+            float life = RandRange(0.35f, 0.70f);
+            dust_.push_back({
+                col.baseX + side * RandRange(10.0f, 22.0f),
+                col.baseY - RandRange(10.0f, col.moundMaxHeight * 1.4f),
+                side * RandRange(60.0f, 170.0f),
+                -RandRange(20.0f, 110.0f),
+                RandRange(2.5f, 4.8f),
+                life, life, true
+            });
         }
+
+        collapses_.push_back(std::move(col));
     }
 
-    void DestroyBallOrSnowmanIntoDust(size_t idx, std::vector<bool>& dead) {
-        if (idx >= snowballs_.size() || dead[idx]) return;
-        const auto& b = snowballs_[idx];
-        BurstIntoSnowdust(b);
-        dead[idx] = true;
+    void UpdateCollapses(float dt) {
+        if (collapses_.empty()) return;
 
-        int childIdx = FindStackedChildIndex(b.id);
-        if (childIdx >= 0 && !dead[childIdx]) {
-            auto& head = snowballs_[childIdx];
-            head.x = b.x;
-            head.y = b.y - std::max(1.0f, b.r + head.r - 3.0f);
-            BurstIntoSnowdust(head);
-            dead[childIdx] = true;
+        std::vector<SnowmanCollapse> alive;
+        alive.reserve(collapses_.size());
+
+        for (auto& col : collapses_) {
+            col.elapsed += dt;
+            float t = std::clamp(col.elapsed / col.duration, 0.0f, 1.0f);
+
+            // Smoothly inject the collapsed snow volume into the underlying surface's heightmap
+            float targetDeposit = SmoothStep((t - 0.20f) / 0.70f);
+            float deltaFrac = std::max(0.0f, targetDeposit - col.depositedFrac);
+            if (deltaFrac > 0.0f && col.targetSurface != nullptr) {
+                auto sit = surfaces_.find(col.targetSurface);
+                if (sit != surfaces_.end()) {
+                    auto& s = sit->second;
+                    float sigma = col.moundHalfWidth / 3.0f;
+                    int idxMin = std::max(0, static_cast<int>((col.baseX - col.moundHalfWidth - s.rect.Left()) / BUCKET_W));
+                    int idxMax = std::min(static_cast<int>(s.heights.size()) - 1,
+                                          static_cast<int>((col.baseX + col.moundHalfWidth - s.rect.Left()) / BUCKET_W));
+                    for (int bi = idxMin; bi <= idxMax; ++bi) {
+                        float bxLocal = (static_cast<float>(bi) + 0.5f) * BUCKET_W;
+                        float worldX = s.rect.Left() + bxLocal;
+                        float dx = (worldX - col.baseX) / std::max(8.0f, sigma);
+                        float bell = std::exp(-0.5f * dx * dx);
+                        float cap = std::min(MAX_MOUND_H, MaxSnowHeightAt(s, bxLocal) * (MAX_MOUND_H / MAX_SNOW_H));
+                        s.heights[bi] = std::min(cap, s.heights[bi] + col.moundMaxHeight * bell * deltaFrac);
+                    }
+                }
+                col.depositedFrac = targetDeposit;
+            }
+
+            // Emit trailing soft snowdust wisps during the first half of the slump
+            if (t < 0.48f) {
+                col.puffAccum += dt * 36.0f;
+                while (col.puffAccum >= 1.0f && dust_.size() < 280) {
+                    col.puffAccum -= 1.0f;
+                    float side = (RandInt(0, 1) == 0) ? 1.0f : -1.0f;
+                    float life = RandRange(0.35f, 0.75f);
+                    dust_.push_back({
+                        col.baseX + side * RandRange(col.moundHalfWidth * 0.35f, col.moundHalfWidth * 0.95f),
+                        col.baseY - RandRange(2.0f, col.moundMaxHeight * (1.0f - t)),
+                        side * RandRange(24.0f, 75.0f),
+                        -RandRange(15.0f, 55.0f),
+                        RandRange(1.3f, 2.8f),
+                        life,
+                        life,
+                        RandInt(0, 2) == 0
+                    });
+                }
+            }
+
+            if (col.elapsed < col.duration) {
+                alive.push_back(std::move(col));
+            }
         }
-    }
-
-    void TriggerSnowmanCollapse(int incomingIdx, int snowmanMemberIdx) {
-        int bodyIdx = -1;
-        int headIdx = -1;
-        const auto& member = snowballs_[snowmanMemberIdx];
-        if (member.stackedOnId >= 0) {
-            headIdx = snowmanMemberIdx;
-            bodyIdx = FindBallIndexById(member.stackedOnId);
-        } else {
-            bodyIdx = snowmanMemberIdx;
-            headIdx = FindStackedChildIndex(member.id);
-        }
-
-        auto startCollapse = [&](int idx, float pushDir, float upKick, float timer) {
-            if (idx < 0 || idx >= static_cast<int>(snowballs_.size())) return;
-            auto& b = snowballs_[idx];
-            if (b.collapsing) return;
-            b.collapsing = true;
-            b.collapseTimer = timer;
-            b.grabbed = false;
-            b.resting = false;
-            b.restingHwnd = nullptr;
-            b.fellFromWindow = false;
-            b.stackedOnId = -1;
-            b.stackLevel = 0;
-            b.aligning = false;
-            b.snowmanReveal = 0.0f;
-            b.vx = pushDir * RandRange(70.0f, 155.0f);
-            b.vy = -upKick;
-        };
-
-        float dir = (snowballs_[incomingIdx].x >= snowballs_[snowmanMemberIdx].x) ? 1.0f : -1.0f;
-        startCollapse(incomingIdx, dir, RandRange(40.0f, 110.0f), 0.34f);
-        startCollapse(headIdx, -dir, RandRange(70.0f, 130.0f), 0.38f);
-        startCollapse(bodyIdx, dir * 0.5f, RandRange(90.0f, 145.0f), 0.32f);
+        collapses_.swap(alive);
     }
 
     bool HasVisualContent() const {
-        if (santa_.active || !flakes_.empty() || !dust_.empty() ||
+        if (santa_.active || !flakes_.empty() || !dust_.empty() || !collapses_.empty() ||
             !sparkles_.empty() || !plows_.empty() || !snowballs_.empty() || !penguins_.empty()) {
             return true;
         }
@@ -1360,7 +1509,7 @@ private:
 
             for (size_t i = 0; i + 1 < n; ++i) {
                 float diff = s.heights[i] - s.heights[i + 1];
-                if (std::abs(diff) > 2.2f) {
+                if (std::abs(diff) > 3.2f) {
                     float flow = diff * 0.22f;
                     s.heights[i] -= flow;
                     s.heights[i + 1] += flow;
@@ -1397,7 +1546,7 @@ private:
 
     // Gently melts accumulated snowbanks & snowballs once the user is active and all flakes/dust have settled
     void UpdateMelting(float dt) {
-        if (snowfallActive_ || !flakes_.empty() || !dust_.empty()) {
+        if (snowfallActive_ || !flakes_.empty() || !dust_.empty() || !collapses_.empty()) {
             meltingActive_ = false;
             meltRamp_ = 0.0f;
             return;
@@ -1421,7 +1570,6 @@ private:
         meltingActive_ = true;
         meltRamp_ = std::min(1.0f, meltRamp_ + dt * 0.75f);
 
-        // 1. Melt taskbar and window snowbanks organically
         for (auto& [_, s] : surfaces_) {
             if (!s.HasSnow()) continue;
             for (size_t i = 0; i < s.heights.size(); ++i) {
@@ -1435,20 +1583,22 @@ private:
             }
         }
 
-        // 2. Melt snowballs & snowmen smoothly downward into the surface
         if (!snowballs_.empty()) {
             std::vector<bool> melted(snowballs_.size(), false);
             bool anyMelted = false;
             for (size_t i = 0; i < snowballs_.size(); ++i) {
                 auto& b = snowballs_[i];
-                if (b.grabbed || b.collapsing) continue;
+                if (b.grabbed) continue;
                 float dr = MELT_BALL_RATE * meltRamp_ * dt;
                 b.r -= dr;
+                b.targetR = b.r;
                 if (b.resting && b.stackedOnId < 0) {
                     b.y += dr;
                 }
-                if (b.stackedOnId >= 0 && b.r < 10.0f) {
-                    b.snowmanReveal = std::min(b.snowmanReveal, std::clamp((b.r - 4.0f) / 6.0f, 0.0f, 1.0f));
+                if (b.r < 10.0f) {
+                    float fade = std::clamp((b.r - 4.0f) / 6.0f, 0.0f, 1.0f);
+                    b.faceReveal = std::min(b.faceReveal, fade);
+                    b.scarfHatReveal = std::min(b.scarfHatReveal, fade);
                 }
                 if (b.r <= 2.5f) {
                     melted[i] = true;
@@ -1502,12 +1652,18 @@ private:
         }
 
         UpdateDust(dt);
+        UpdateCollapses(dt);
         UpdateMelting(dt);
         UpdatePlows(dt);
         UpdatePenguins(dt);
         UpdateSnowballs(dt);
         UpdateSanta(dt);
         UpdateSparkles(dt);
+
+        if (TargetFrameMs() != frameMs_) {
+            frameMs_ = TargetFrameMs();
+            SetTimer(hwnd_, TIMER_TICK, frameMs_, nullptr);
+        }
 
         bool hasContent = HasVisualContent();
         if (hasContent || lastFrameHadContent_) {
@@ -1597,7 +1753,7 @@ private:
                                             int sideDir = (bx < s.rect.w * 0.5f) ? -1 : 1;
                                             SpawnCornerSlideDust(s.rect.Left() + bx, s.rect.Top() + CornerDropAt(s, bx) - cap, sideDir, 1);
                                         }
-                                        s.heights[bi] = std::min(cap, added);
+                                        s.heights[bi] = (added > cap) ? std::max(cap, s.heights[bi]) : added;
                                     }
                                 }
                                 landed = true;
@@ -1618,7 +1774,6 @@ private:
         }
         flakes_.swap(next);
 
-        // Don't dispatch new auto-plows once the user is back and snow is settling/melting
         if (!snowfallActive_) return;
 
         bool hasTbPlow = false;
@@ -1694,7 +1849,7 @@ private:
                         pg.y = static_cast<float>(height_) - std::min(5.0f, sh * 0.30f);
                         if (snowfallActive_) {
                             pg.dustTimer -= dt;
-                            if (pg.dustTimer <= 0.0f && dust_.size() < 260) {
+                            if (pg.dustTimer <= 0.0f && dust_.size() < 280) {
                                 pg.dustTimer = RandRange(0.28f, 0.55f);
                                 float life = RandRange(0.35f, 0.65f);
                                 dust_.push_back({
@@ -1737,10 +1892,10 @@ private:
 
     void TossSnowmenNearPlow(const SnowPlow& pl) {
         for (auto& b : snowballs_) {
-            if (b.grabbed || b.collapsing) continue;
+            if (b.grabbed) continue;
             float dx = b.x - pl.x;
             bool inBladeX = (pl.dir == 1) ? (dx > -18.0f && dx < 46.0f) : (dx < 18.0f && dx > -46.0f);
-            bool inHeightY = (b.y + b.r >= pl.y - 82.0f && b.y - b.r <= pl.y + 8.0f);
+            bool inHeightY = (b.y + b.r >= pl.y - 115.0f && b.y - b.r <= pl.y + 8.0f);
             if (inBladeX && inHeightY) {
                 b.vx = pl.dir * RandRange(240.0f, 440.0f);
                 b.vy = -RandRange(280.0f, 480.0f);
@@ -1750,7 +1905,9 @@ private:
                 b.stackLevel = 0;
                 b.stackedOnId = -1;
                 b.aligning = false;
-                b.snowmanReveal = 0.0f;
+                b.faceReveal = 0.0f;
+                b.scarfHatReveal = 0.0f;
+                b.oldFaceFade = 0.0f;
             }
         }
     }
@@ -1843,13 +2000,47 @@ private:
     }
 
     void UpdateSnowballs(float dt) {
+        if (snowballs_.empty()) return;
+
+        POINT curPt{};
+        GetCursorPos(&curPt);
+        float cursorX = static_cast<float>(curPt.x - workArea_.left);
+        float cursorY = static_cast<float>(curPt.y - workArea_.top);
+
         std::vector<bool> dead(snowballs_.size(), false);
 
+        // 1. Springs, radius growth smoothing, and free-body physics for base/unstacked snowballs
         for (size_t i = 0; i < snowballs_.size(); ++i) {
             auto& b = snowballs_[i];
-            if (dead[i] || b.grabbed) continue;
-            if (b.stackedOnId >= 0 && !b.collapsing) continue;
+            if (dead[i]) continue;
 
+            // Smooth radius growth interpolation when rolling
+            if (std::abs(b.targetR - b.r) > 0.02f) {
+                b.r += (b.targetR - b.r) * std::min(1.0f, dt * 14.0f);
+            }
+
+            // Smooth squash-and-stretch spring
+            b.squashVel += (-185.0f * b.squash - 15.5f * b.squashVel) * dt;
+            b.squash += b.squashVel * dt;
+            if (std::abs(b.squash) < 0.001f && std::abs(b.squashVel) < 0.001f) {
+                b.squash = 0.0f;
+                b.squashVel = 0.0f;
+            }
+
+            // Smooth fade-out of old middle-ball face when promoted from 2 -> 3 balls
+            if (b.oldFaceFade > 0.0f) {
+                b.oldFaceFade = std::max(0.0f, b.oldFaceFade - dt * 6.5f);
+            }
+
+            if (b.grabbed) {
+                if (!b.rollingOnSnow) {
+                    b.y += (static_cast<float>(lastMouse_.y) - b.y) * (1.0f - std::exp(-24.0f * dt));
+                }
+                continue;
+            }
+            if (b.stackedOnId >= 0) continue; // Upper stacked balls follow their parent below
+
+            // Detect if a base ball rolled off or lost the app window underneath it
             if (b.restingHwnd != nullptr && b.restingHwnd != TASKBAR_KEY) {
                 auto rit = surfaces_.find(b.restingHwnd);
                 bool stillOnWin = (rit != surfaces_.end() &&
@@ -1857,10 +2048,11 @@ private:
                                    b.x <= rit->second.rect.Right() &&
                                    std::abs((b.y + b.r) - rit->second.rect.Top()) <= 14.0f);
                 if (!stillOnWin) {
-                    b.fellFromWindow = true;
-                    b.restingHwnd = nullptr;
-                    int childIdx = FindStackedChildIndex(b.id);
-                    if (childIdx >= 0) snowballs_[childIdx].fellFromWindow = true;
+                    auto chain = GetStackChainFromIndex(static_cast<int>(i));
+                    for (int ci : chain) {
+                        snowballs_[ci].fellFromWindow = true;
+                        snowballs_[ci].restingHwnd = nullptr;
+                    }
                 }
             }
 
@@ -1868,38 +2060,13 @@ private:
             b.vy += GRAVITY * dt;
             b.x += b.vx * dt;
             b.y += b.vy * dt;
+            if (std::abs(b.vx) > 2.0f) {
+                b.rollAngle += (b.vx * dt) / std::max(6.0f, b.r);
+            }
             b.resting = false;
 
-            if (b.collapsing) {
-                b.collapseTimer -= dt;
-                bool hitFloor = false;
-                if (b.y + b.r >= static_cast<float>(height_)) {
-                    b.y = static_cast<float>(height_) - b.r;
-                    hitFloor = true;
-                } else if (b.vy > 0.0f) {
-                    for (HWND h : zOrder_) {
-                        auto it = surfaces_.find(h);
-                        if (it == surfaces_.end()) continue;
-                        const auto& s = it->second;
-                        if (b.x >= s.rect.Left() && b.x <= s.rect.Right()) {
-                            float sy = s.rect.Top();
-                            if (prevBottom <= sy + 12.0f && (b.y + b.r) >= sy - 4.0f) {
-                                b.y = sy - b.r;
-                                hitFloor = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (b.collapseTimer <= 0.0f || (hitFloor && b.collapseTimer < 0.22f)) {
-                    BurstIntoSnowdust(b);
-                    dead[i] = true;
-                }
-                continue;
-            }
-
             if (b.x - b.r < 0.0f || b.x + b.r > static_cast<float>(width_)) {
-                if (std::abs(b.vx) > 350.0f) {
+                if (std::abs(b.vx) > 380.0f) {
                     SplatSnowball(b);
                     dead[i] = true;
                     continue;
@@ -1917,20 +2084,28 @@ private:
                     float sy = s.rect.Top();
                     if (b.vy >= 0.0f && prevBottom <= sy + 12.0f && (b.y + b.r) >= sy - 6.0f) {
                         if (s.isTaskbar && b.fellFromWindow) {
+                            // Fell from an app window onto the taskbar -> smooth slump collapse!
                             b.y = sy - b.r;
-                            DestroyBallOrSnowmanIntoDust(i, dead);
+                            auto chain = GetStackChainFromIndex(static_cast<int>(i));
+                            StartSmoothCollapse(chain, s.hwnd, sy, dead);
                         } else if (!b.fellFromWindow && std::hypot(b.vx, b.vy) > 540.0f) {
                             SplatSnowball(b);
                             dead[i] = true;
                         } else {
+                            if (b.vy > 110.0f) {
+                                b.squash = std::max(-0.24f, -b.vy / 1500.0f);
+                            }
                             b.y = sy - b.r;
-                            b.vy = (std::abs(b.vy) > 90.0f) ? -b.vy * 0.22f : 0.0f;
+                            b.vy = (std::abs(b.vy) > 95.0f) ? -b.vy * 0.20f : 0.0f;
                             b.resting = (b.vy == 0.0f);
-                            b.vx *= 0.80f;
+                            b.vx *= std::pow(0.93f, dt * 30.0f);
                             b.restingHwnd = s.hwnd;
                             b.fellFromWindow = false;
-                            int childIdx = FindStackedChildIndex(b.id);
-                            if (childIdx >= 0) snowballs_[childIdx].fellFromWindow = false;
+                            auto chain = GetStackChainFromIndex(static_cast<int>(i));
+                            for (int ci : chain) {
+                                snowballs_[ci].restingHwnd = s.hwnd;
+                                snowballs_[ci].fellFromWindow = false;
+                            }
                         }
                         break;
                     }
@@ -1940,119 +2115,203 @@ private:
             if (!dead[i] && b.y + b.r > static_cast<float>(height_)) {
                 b.y = static_cast<float>(height_) - b.r;
                 if (b.fellFromWindow) {
-                    DestroyBallOrSnowmanIntoDust(i, dead);
+                    auto chain = GetStackChainFromIndex(static_cast<int>(i));
+                    StartSmoothCollapse(chain, hasBottomTaskbar_ ? TASKBAR_KEY : nullptr, static_cast<float>(height_), dead);
                 } else {
                     b.vy = 0.0f;
-                    b.vx *= 0.80f;
+                    b.vx *= std::pow(0.93f, dt * 30.0f);
                     b.resting = true;
                     b.restingHwnd = hasBottomTaskbar_ ? TASKBAR_KEY : nullptr;
                 }
             }
         }
 
-        // Smooth arc realignment for stacked snowman heads
-        for (size_t i = 0; i < snowballs_.size(); ++i) {
-            auto& head = snowballs_[i];
-            if (dead[i] || head.grabbed || head.collapsing || head.stackedOnId < 0) continue;
+        // 2. Smooth arc realignment, head/body positioning, cursor tracking & occasional wave
+        //    Update in level order (level 1 first, then level 2) so 3-ball chains stay locked cleanly
+        for (int targetLevel = 1; targetLevel <= 2; ++targetLevel) {
+            for (size_t i = 0; i < snowballs_.size(); ++i) {
+                auto& b = snowballs_[i];
+                if (dead[i] || b.grabbed || b.stackedOnId < 0) continue;
 
-            int pIdx = FindBallIndexById(head.stackedOnId);
-            if (pIdx < 0 || dead[pIdx] || snowballs_[pIdx].grabbed || snowballs_[pIdx].collapsing) {
-                head.stackedOnId = -1;
-                head.stackLevel = 0;
-                head.aligning = false;
-                head.snowmanReveal = 0.0f;
-                continue;
-            }
-
-            const auto& body = snowballs_[pIdx];
-            float nestDist = std::max(1.0f, body.r + head.r - 3.0f);
-
-            if (head.aligning) {
-                head.alignAngle *= std::exp(-9.5f * dt);
-                if (std::abs(head.alignAngle) < 0.006f) {
-                    head.alignAngle = 0.0f;
-                    head.aligning = false;
+                int pIdx = FindBallIndexById(b.stackedOnId);
+                if (pIdx < 0 || dead[pIdx] || snowballs_[pIdx].grabbed) {
+                    b.stackedOnId = -1;
+                    b.stackLevel = 0;
+                    b.aligning = false;
+                    b.faceReveal = 0.0f;
+                    b.scarfHatReveal = 0.0f;
+                    continue;
                 }
-            }
 
-            head.x = body.x + std::sin(head.alignAngle) * nestDist;
-            head.y = body.y - std::cos(head.alignAngle) * nestDist;
-            head.vx = 0.0f;
-            head.vy = 0.0f;
-            head.resting = body.resting;
-            head.restingHwnd = body.restingHwnd;
-            head.fellFromWindow = body.fellFromWindow;
-            head.stackLevel = 1;
+                int level = snowballs_[pIdx].stackLevel + 1;
+                if (level != targetLevel) continue;
+                b.stackLevel = level;
 
-            if (!meltingActive_ && std::abs(head.alignAngle) < 0.25f) {
-                head.snowmanReveal = std::min(1.0f, head.snowmanReveal + dt * 4.5f);
+                const auto& parent = snowballs_[pIdx];
+                float nestDist = std::max(1.0f, (parent.r + b.r) * 0.82f);
+                if (b.aligning) b.alignDist += (nestDist - b.alignDist) * (1.0f - std::exp(-10.5f * dt));
+                else b.alignDist = nestDist;
+
+                if (b.aligning) {
+                    b.alignAngle *= std::exp(-10.5f * dt);
+                    if (std::abs(b.alignAngle) < 0.005f && std::abs(b.alignDist - nestDist) < 0.25f) {
+                        b.alignAngle = 0.0f;
+                        b.aligning = false;
+                    }
+                }
+
+                b.x = parent.x + std::sin(b.alignAngle) * b.alignDist;
+                b.y = parent.y - std::cos(b.alignAngle) * b.alignDist;
+                b.vx = 0.0f;
+                b.vy = 0.0f;
+                b.resting = parent.resting;
+                b.restingHwnd = parent.restingHwnd;
+                b.fellFromWindow = parent.fellFromWindow;
+
+                bool isTopHead = (FindStackedChildIndex(b.id) < 0);
+                if (isTopHead) {
+                    if (!meltingActive_ && std::abs(b.alignAngle) < 0.28f) {
+                        b.faceReveal = std::min(1.0f, b.faceReveal + dt * 4.2f);
+                        if (b.stackLevel >= 2) {
+                            b.scarfHatReveal = std::min(1.0f, b.scarfHatReveal + dt * 3.0f);
+                        } else {
+                            b.scarfHatReveal = std::max(0.0f, b.scarfHatReveal - dt * 5.0f);
+                        }
+                    }
+
+                    // Smooth cursor tracking (eyes + carrot nose)
+                    float dx = cursorX - b.x;
+                    float dy = cursorY - b.y;
+                    float tx = dx / (std::abs(dx) + 95.0f);
+                    float ty = std::clamp(dy / (std::abs(dy) + 120.0f), -0.70f, 0.70f);
+                    float k = 1.0f - std::exp(-11.0f * dt);
+                    b.lookX += (tx - b.lookX) * k;
+                    b.lookY += (ty - b.lookY) * k;
+
+                    // Occasional friendly waving (for both 2-ball and 3-ball snowmen!)
+                    if (b.faceReveal > 0.85f && !meltingActive_) {
+                        bool nearNow = std::hypot(dx, dy) < b.r * 5.0f;
+                        if (nearNow && !b.cursorNear && b.waveTimer <= 0.0f) {
+                            b.waveTimer = 0.001f;
+                            b.waveSide = (dx >= 0.0f) ? 1 : -1;
+                        }
+                        b.cursorNear = nearNow;
+                        if (b.waveTimer > 0.0f) {
+                            b.waveTimer += dt;
+                            if (b.waveTimer >= 1.50f) {
+                                b.waveTimer = 0.0f;
+                                b.waveCooldown = RandRange(6.0f, 12.5f);
+                            }
+                        } else {
+                            b.waveCooldown -= dt;
+                            if (b.waveCooldown <= 0.0f) {
+                                b.waveTimer = 0.001f;
+                                // Wave the arm facing the cursor for extra charm
+                                b.waveSide = (cursorX >= b.x) ? 1 : -1;
+                            }
+                        }
+                    }
+                } else {
+                    // Promoted to middle torso of a 3-ball snowman
+                    b.faceReveal = 0.0f;
+                    b.scarfHatReveal = 0.0f;
+                    b.waveTimer = 0.0f;
+                }
             }
         }
 
-        // Snowball-to-snowball stacking (+/- 30 deg), 3rd-ball collapse, and splats
+        // 3. Snowball-to-snowball stacking (+/- 30 deg for 2-ball & 3-ball) + 4th-ball smooth collapse
         for (size_t i = 0; i < snowballs_.size(); ++i) {
-            if (dead[i] || snowballs_[i].grabbed || snowballs_[i].collapsing) continue;
-            if (snowballs_[i].stackedOnId >= 0) continue;
+            if (dead[i] || snowballs_[i].grabbed || snowballs_[i].stackedOnId >= 0) continue;
+            // Don't let an already-tall stack act as the dropped ball
+            if (FindStackedChildIndex(snowballs_[i].id) >= 0) continue;
 
             for (size_t j = 0; j < snowballs_.size(); ++j) {
-                if (i == j || dead[j] || snowballs_[j].grabbed || snowballs_[j].collapsing) continue;
+                if (i == j || dead[j] || snowballs_[j].grabbed) continue;
+                if (AreInSameStack(static_cast<int>(i), static_cast<int>(j))) continue;
 
                 auto& a = snowballs_[i];
                 auto& b = snowballs_[j];
-                if (b.stackedOnId == a.id) continue;
+
+                auto targetChain = GetStackChainFromIndex(static_cast<int>(j));
+                int targetHeight = static_cast<int>(targetChain.size());
+                bool bIsTopOfStack = (!targetChain.empty() && targetChain.back() == static_cast<int>(j));
 
                 float dx = a.x - b.x;
-                float dy = b.y - a.y;
+                float dy = b.y - a.y; // positive when `a` is above `b`
                 float dist = std::hypot(dx, dy);
                 float minDist = a.r + b.r - 2.0f;
 
-                bool bIsSnowmanHead = (b.stackedOnId >= 0);
-                bool bIsSnowman = IsPartOfSnowman(static_cast<int>(j));
-                bool aIsSnowman = IsPartOfSnowman(static_cast<int>(i));
+                bool hitHatZone = bIsTopOfStack && (targetHeight >= 3) && (dy > 0.0f) &&
+                                  (std::abs(dx) < b.r * 1.25f) && (dy < a.r + b.r + 16.0f);
 
-                bool hitSnowmanHatZone = bIsSnowmanHead && (dy > 0.0f) &&
-                                         (std::abs(dx) < b.r * 1.15f) &&
-                                         (dy < a.r + b.r + 14.0f);
-
-                if ((dist > 0.001f && dist < minDist + 3.0f) || hitSnowmanHatZone) {
-                    if (bIsSnowman && !aIsSnowman) {
-                        if (dy > -b.r * 0.35f || hitSnowmanHatZone) {
-                            TriggerSnowmanCollapse(static_cast<int>(i), static_cast<int>(j));
+                if ((dist > 0.001f && dist < minDist + 3.0f) || hitHatZone) {
+                    // Attempting to stack a 4th snowball onto a 3-ball snowman -> SMOOTH SLUMP COLLAPSE!
+                    if (targetHeight >= 3) {
+                        if (dy > -b.r * 0.45f || hitHatZone) {
+                            std::vector<int> allBalls = targetChain;
+                            allBalls.push_back(static_cast<int>(i));
+                            const auto& baseBall = snowballs_[targetChain.front()];
+                            HWND surfHwnd = baseBall.restingHwnd ? baseBall.restingHwnd : (hasBottomTaskbar_ ? TASKBAR_KEY : nullptr);
+                            float surfY = baseBall.y + baseBall.r;
+                            if (surfHwnd) {
+                                auto sit = surfaces_.find(surfHwnd);
+                                if (sit != surfaces_.end()) surfY = sit->second.rect.Top();
+                            }
+                            StartSmoothCollapse(allBalls, surfHwnd, surfY, dead);
                             break;
                         }
                     }
 
+                    // High-speed snowball fight splat
                     float relSpeed = std::hypot(a.vx - b.vx, a.vy - b.vy);
-                    if (relSpeed > 480.0f || std::abs(a.vx - b.vx) > 290.0f) {
+                    if (relSpeed > 490.0f || std::abs(a.vx - b.vx) > 300.0f) {
                         SplatSnowball(a);
                         SplatSnowball(b);
                         dead[i] = dead[j] = true;
                         break;
                     }
 
-                    if (!aIsSnowman && !bIsSnowman && dy > 0.0f) {
+                    // Stack onto the top ball of a 1-ball or 2-ball stack within +/- 30 deg of Y-axis
+                    if (bIsTopOfStack && targetHeight <= 2 && dy > 0.0f) {
                         float angleFromY = std::atan2(std::abs(dx), dy);
                         if (angleFromY <= STACK_MAX_ANGLE_RAD) {
+                            // If upgrading a 2-ball snowman -> 3-ball snowman, smoothly fade old face off middle ball
+                            if (targetHeight == 2) {
+                                b.oldFaceFade = b.faceReveal;
+                                b.faceReveal = 0.0f;
+                                b.waveTimer = 0.0f;
+                                a.lookX = b.lookX;
+                                a.lookY = b.lookY;
+                            }
+
                             a.stackedOnId = b.id;
-                            a.stackLevel = 1;
+                            a.stackLevel = targetHeight; // 1 for 2-ball head, 2 for 3-ball head
                             a.aligning = true;
                             a.alignAngle = std::atan2(dx, dy);
+                            a.alignDist = dist;
                             a.vx = 0.0f;
                             a.vy = 0.0f;
-                            a.resting = true;
+                            a.resting = b.resting;
                             a.restingHwnd = b.restingHwnd;
                             a.fellFromWindow = b.fellFromWindow;
-                            a.snowmanReveal = 0.0f;
-                            b.vx *= 0.15f;
+                            a.faceReveal = 0.0f;
+                            a.scarfHatReveal = 0.0f;
+                            a.waveCooldown = RandRange(2.2f, 4.5f);
+                            a.waveTimer = 0.0f;
+                            a.squash = -0.22f;
+                            b.squash = -0.15f;
+                            snowballs_[targetChain.front()].vx *= 0.12f;
                             break;
                         }
                     }
 
+                    // Normal side bump separation
                     if (dist > 0.001f && dist < minDist) {
                         float overlap = (minDist - dist) * 0.5f;
                         float nx = dx / dist, ny = (a.y - b.y) / dist;
                         a.x += nx * overlap; a.y += ny * overlap;
-                        if (!bIsSnowman) {
+                        if (targetHeight == 1) {
                             b.x -= nx * overlap; b.y -= ny * overlap;
                         }
                     }
@@ -2238,89 +2497,251 @@ private:
         g.Restore(st);
     }
 
-    void DrawSnowmanStickArms(Graphics& g, const Snowball& body, BYTE alpha) {
-        Pen mainStick(Color(alpha, 104, 62, 34), 2.6f);
-        mainStick.SetStartCap(LineCapRound);
-        mainStick.SetEndCap(LineCapRound);
-        Pen twigPen(Color(alpha, 104, 62, 34), 1.7f);
-        twigPen.SetEndCap(LineCapRound);
-
-        float lx0 = body.x - body.r * 0.78f;
-        float ly0 = body.y - body.r * 0.12f;
-        float lx1 = body.x - body.r * 1.95f;
-        float ly1 = body.y - body.r * 0.78f;
-        g.DrawLine(&mainStick, lx0, ly0, lx1, ly1);
-        float lmx = lx0 + (lx1 - lx0) * 0.72f;
-        float lmy = ly0 + (ly1 - ly0) * 0.72f;
-        g.DrawLine(&twigPen, lmx, lmy, lmx - body.r * 0.32f, lmy - body.r * 0.36f);
-        g.DrawLine(&twigPen, lmx, lmy, lmx - body.r * 0.36f, lmy + body.r * 0.14f);
-
-        float rx0 = body.x + body.r * 0.78f;
-        float ry0 = body.y - body.r * 0.12f;
-        float rx1 = body.x + body.r * 1.95f;
-        float ry1 = body.y - body.r * 0.78f;
-        g.DrawLine(&mainStick, rx0, ry0, rx1, ry1);
-        float rmx = rx0 + (rx1 - rx0) * 0.72f;
-        float rmy = ry0 + (ry1 - ry0) * 0.72f;
-        g.DrawLine(&twigPen, rmx, rmy, rmx + body.r * 0.32f, rmy - body.r * 0.36f);
-        g.DrawLine(&twigPen, rmx, rmy, rmx + body.r * 0.36f, rmy + body.r * 0.14f);
+    // Slightly irregular ball outline; each ball has its own shape, which turns as it rolls
+    void FillSnowBlob(Graphics& g, const Brush& br, float cx, float cy, float rx, float ry, int seed, float angle) {
+        constexpr int kPts = 24;
+        PointF pts[kPts];
+        float phase = static_cast<float>(seed) * 2.399f;
+        for (int i = 0; i < kPts; ++i) {
+            float th = 2.0f * PI_F * static_cast<float>(i) / kPts;
+            float a = th - angle;
+            float k = 1.0f + 0.045f * std::sin(2.0f * a + phase) + 0.032f * std::sin(3.0f * a + phase * 1.7f)
+                           + 0.018f * std::sin(5.0f * a + phase * 2.9f);
+            pts[i] = PointF(cx + std::cos(th) * rx * k, cy + std::sin(th) * ry * k);
+        }
+        g.FillClosedCurve(&br, pts, kPts);
     }
 
-    void DrawSnowmanAccessories(Graphics& g, const Snowball& head, const Snowball& body, BYTE alpha) {
-        float neckY = head.y + head.r - 1.5f;
-        float neckW = std::min(head.r, body.r) * 1.85f;
-        SolidBrush scarfRed(Color(alpha, 215, 28, 38));
-        SolidBrush scarfStripe(Color(alpha, 245, 215, 110));
-        Pen scarfOutline(Color(alpha, 155, 18, 26), 1.0f);
+    // Draws a snowball with squash-and-stretch + subtle rotating snow dimples so rolling is visible
+    void DrawSnowballSphere(Graphics& g, const Snowball& b) {
+        float fade = (b.r < 6.0f) ? std::clamp((b.r - 2.0f) / 4.0f, 0.0f, 1.0f) : 1.0f;
+        float sx = 1.0f - b.squash * 0.65f;
+        float sy = 1.0f + b.squash;
+        float rx = b.r * sx;
+        float ry = b.r * sy;
+        float cy = (b.y + b.r) - ry; // Anchor bottom during squash
+
+        SolidBrush ballFill(Color(static_cast<BYTE>(255.0f * fade), SNOW_R, SNOW_G, SNOW_B));
+        FillSnowBlob(g, ballFill, b.x, cy, rx, ry, b.id, b.rollAngle);
+
+        // Snow texture only while the ball is being carried or rolled
+        if (b.stackedOnId < 0 && b.r > 7.5f && (b.grabbed || std::abs(b.vx) > 8.0f)) {
+            SolidBrush speck(Color(static_cast<BYTE>(75.0f * fade), 175, 206, 232));
+            for (int k = 0; k < 3; ++k) {
+                float a = b.rollAngle + static_cast<float>(k) * (2.0f * PI_F / 3.0f);
+                float dist = b.r * (0.42f + 0.12f * static_cast<float>(k % 2));
+                float px = b.x + std::cos(a) * dist * sx;
+                float py = cy + std::sin(a) * dist * sy;
+                float sr = std::max(1.1f, b.r * 0.10f);
+                g.FillEllipse(&speck, px - sr, py - sr, sr * 2.0f, sr * 2.0f);
+            }
+        }
+    }
+
+    // Stick branch arms with occasional smooth waving animation
+    void DrawSnowmanStickArms(Graphics& g, const Snowball& torso, float reveal, float waveTimer, int waveSide) {
+        if (reveal <= 0.02f) return;
+        float eased = EaseOutBack(reveal);
+        BYTE alpha = static_cast<BYTE>(255.0f * std::clamp(reveal, 0.0f, 1.0f));
+
+        Pen mainStick(Color(alpha, 104, 62, 34), 2.5f);
+        mainStick.SetStartCap(LineCapRound);
+        mainStick.SetEndCap(LineCapRound);
+        Pen twigPen(Color(alpha, 104, 62, 34), 1.65f);
+        twigPen.SetEndCap(LineCapRound);
+
+        // Compute smooth wave envelope (raise -> 3 waves -> lower)
+        float waveLiftDeg = 0.0f;
+        if (waveTimer > 0.0f) {
+            float env = 1.0f;
+            if (waveTimer < 0.25f) env = SmoothStep(waveTimer / 0.25f);
+            else if (waveTimer > 1.15f) env = SmoothStep((1.50f - waveTimer) / 0.35f);
+            float osc = std::sin((waveTimer - 0.20f) * 13.0f) * 18.0f;
+            waveLiftDeg = env * (34.0f + osc);
+        }
+
+        float armLen = torso.r * 1.32f * std::clamp(eased, 0.0f, 1.15f);
+
+        auto drawArm = [&](int side) {
+            float baseDeg = -24.0f; // Gentle resting upward angle
+            float extraDeg = (waveSide == side) ? -waveLiftDeg : 0.0f;
+            float angRad = (baseDeg + extraDeg) * PI_F / 180.0f;
+
+            float sx = torso.x + side * torso.r * 0.78f;
+            float sy = torso.y - torso.r * 0.12f;
+            float ex = sx + side * std::cos(angRad) * armLen;
+            float ey = sy + std::sin(angRad) * armLen;
+            g.DrawLine(&mainStick, sx, sy, ex, ey);
+
+            float mx = sx + (ex - sx) * 0.70f;
+            float my = sy + (ey - sy) * 0.70f;
+            float twigLen = torso.r * 0.42f * std::clamp(reveal, 0.0f, 1.0f);
+            float t1 = angRad - 0.55f;
+            float t2 = angRad + 0.48f;
+            g.DrawLine(&twigPen, mx, my, mx + side * std::cos(t1) * twigLen, my + std::sin(t1) * twigLen);
+            g.DrawLine(&twigPen, mx, my, mx + side * std::cos(t2) * twigLen, my + std::sin(t2) * twigLen);
+        };
+
+        drawArm(-1);
+        drawArm(1);
+    }
+
+    // Two black eyes + orange carrot nose that smoothly track the cursor (2-ball & 3-ball heads)
+    void DrawSnowmanFace(Graphics& g, float hx, float hy, float hr, float lookX, float lookY, float reveal) {
+        if (reveal <= 0.02f) return;
+        float pop = std::clamp(EaseOutBack(reveal), 0.0f, 1.12f);
+        BYTE alpha = static_cast<BYTE>(255.0f * std::clamp(reveal, 0.0f, 1.0f));
+
+        // Subtle perspective shift across the head sphere
+        float faceCx = hx + lookX * hr * 0.34f;
+        float faceCy = hy - hr * 0.12f + lookY * hr * 0.22f;
+        float eyeSep = hr * 0.30f * (1.0f - 0.24f * std::abs(lookX));
+        float eyeR = std::max(1.8f, hr * 0.135f) * pop;
+
+        SolidBrush coal(Color(alpha, 24, 26, 32));
+        g.FillEllipse(&coal, faceCx - eyeSep - eyeR, faceCy - eyeR, eyeR * 2.0f, eyeR * 2.0f);
+        g.FillEllipse(&coal, faceCx + eyeSep - eyeR, faceCy - eyeR, eyeR * 2.0f, eyeR * 2.0f);
+
+        // Orange carrot nose pointing cleanly toward the cursor (seamlessly flips left/right!)
+        float noseBaseX = hx + lookX * hr * 0.26f;
+        float noseBaseY = hy + hr * 0.08f + lookY * hr * 0.18f;
+        float noseLenX = lookX * hr * 0.85f * pop;
+        float noseLenY = (1.0f + lookY * hr * 0.28f) * pop;
+        float baseHalfH = std::max(1.8f, hr * 0.17f) * pop;
+
+        SolidBrush carrot(Color(alpha, 207, 118, 58));
+        Pen carrotRim(Color(alpha, 168, 90, 46), 0.85f);
+        carrotRim.SetLineJoin(LineJoinRound);
+
+        if (std::abs(lookX) < 0.12f) {
+            // Looking almost straight at the user -> cute foreshortened carrot tip
+            float tipR = std::max(1.9f, hr * 0.18f) * pop;
+            g.FillEllipse(&carrot, noseBaseX + noseLenX - tipR, noseBaseY - tipR, tipR * 2.0f, tipR * 2.0f);
+            g.DrawEllipse(&carrotRim, noseBaseX + noseLenX - tipR, noseBaseY - tipR, tipR * 2.0f, tipR * 2.0f);
+        } else {
+            float back = (noseLenX >= 0.0f ? -1.0f : 1.0f) * baseHalfH * 1.15f;
+            PointF top(noseBaseX, noseBaseY - baseHalfH);
+            PointF tip(noseBaseX + noseLenX, noseBaseY + noseLenY);
+            PointF bottom(noseBaseX, noseBaseY + baseHalfH);
+            GraphicsPath nose;
+            nose.AddLine(top, tip);
+            nose.AddLine(tip, bottom);
+            nose.AddBezier(bottom, PointF(bottom.X + back, bottom.Y), PointF(top.X + back, top.Y), top);
+            nose.CloseFigure();
+            g.FillPath(&carrot, &nose);
+            g.DrawPath(&carrotRim, &nose);
+        }
+    }
+
+    // Red scarf + top hat with smooth transition (3-ball snowman only)
+    void DrawSnowmanScarfAndHat(Graphics& g, float hx, float hy, float hr, float torsoR, float lookX, float reveal) {
+        if (reveal <= 0.02f) return;
+        float ease = EaseOutCubic(reveal);
+        float pop = EaseOutBack(reveal);
+        BYTE alpha = static_cast<BYTE>(255.0f * std::clamp(reveal, 0.0f, 1.0f));
+
+        // 1. Red scarf smoothly wrapping around the neck + tail unfurling downward
+        float neckY = hy + hr * 0.72f;
+        float neckW = std::min(hr, torsoR) * 1.90f * std::clamp(ease, 0.2f, 1.0f);
+        float tailDrop = torsoR * 0.95f * std::clamp(ease, 0.0f, 1.0f);
+        float tailSide = 1.0f; // Scarf stays put while the head turns
+
+        SolidBrush scarfRed(Color(alpha, 164, 62, 68));
+        Pen scarfOutline(Color(alpha, 122, 44, 52), 0.95f);
 
         PointF tail[4] = {
-            { head.x + neckW * 0.18f, neckY + 1.0f },
-            { head.x + neckW * 0.44f, neckY + 1.0f },
-            { head.x + neckW * 0.56f, neckY + body.r * 0.92f },
-            { head.x + neckW * 0.24f, neckY + body.r * 0.86f }
+            { hx + tailSide * neckW * 0.16f, neckY + 1.0f },
+            { hx + tailSide * neckW * 0.42f, neckY + 1.0f },
+            { hx + tailSide * neckW * 0.54f, neckY + tailDrop },
+            { hx + tailSide * neckW * 0.22f, neckY + tailDrop * 0.92f }
         };
         g.FillPolygon(&scarfRed, tail, 4);
         g.DrawPolygon(&scarfOutline, tail, 4);
 
-        RectF wrapRect(head.x - neckW * 0.5f, neckY - 3.0f, neckW, 6.2f);
-        g.FillRectangle(&scarfRed, wrapRect);
-        g.FillRectangle(&scarfStripe, head.x - neckW * 0.5f + 2.0f, neckY - 0.5f, neckW - 4.0f, 1.4f);
-        g.DrawRectangle(&scarfOutline, wrapRect);
+        Pen wrap(Color(alpha, 164, 62, 68), 6.2f);
+        wrap.SetStartCap(LineCapRound);
+        wrap.SetEndCap(LineCapRound);
+        float half = neckW * 0.46f;
+        g.DrawBezier(&wrap, hx - half, neckY - 1.5f, hx - half * 0.4f, neckY + 2.0f,
+                     hx + half * 0.4f, neckY + 2.0f, hx + half, neckY - 1.5f);
+        Pen stripe(Color(alpha, 196, 176, 136), 1.3f);
+        g.DrawBezier(&stripe, hx - half, neckY - 1.5f, hx - half * 0.4f, neckY + 2.0f,
+                     hx + half * 0.4f, neckY + 2.0f, hx + half, neckY - 1.5f);
 
-        SolidBrush coal(Color(alpha, 26, 28, 34));
-        float eyeR = std::max(1.9f, head.r * 0.14f);
-        g.FillEllipse(&coal, head.x - head.r * 0.32f - eyeR, head.y - head.r * 0.26f - eyeR, eyeR * 2.0f, eyeR * 2.0f);
-        g.FillEllipse(&coal, head.x + head.r * 0.32f - eyeR, head.y - head.r * 0.26f - eyeR, eyeR * 2.0f, eyeR * 2.0f);
+        // 2. Top hat smoothly dropping onto head with subtle gaze tilt
+        GraphicsState st = g.Save();
+        float dropOffset = (1.0f - pop) * -13.0f;
+        g.TranslateTransform(hx, hy - hr - 1.5f + dropOffset);
+        g.RotateTransform(lookX * 6.5f);
 
-        float dotR = std::max(1.2f, head.r * 0.085f);
-        for (int k = 0; k < 5; ++k) {
-            float t = static_cast<float>(k) / 4.0f;
-            float ang = (28.0f + t * 124.0f) * PI_F / 180.0f;
-            float sx = head.x - std::cos(ang) * (head.r * 0.46f);
-            float sy = head.y + head.r * 0.10f + std::sin(ang) * (head.r * 0.42f);
-            g.FillEllipse(&coal, sx - dotR, sy - dotR, dotR * 2.0f, dotR * 2.0f);
-        }
-
-        SolidBrush carrot(Color(alpha, 248, 122, 24));
-        Pen carrotRim(Color(alpha, 195, 78, 12), 0.9f);
-        PointF nose[3] = {
-            { head.x, head.y - 2.0f },
-            { head.x + head.r * 0.95f, head.y + 1.5f },
-            { head.x, head.y + 3.2f }
-        };
-        g.FillPolygon(&carrot, nose, 3);
-        g.DrawPolygon(&carrotRim, nose, 3);
-
-        float brimW = head.r * 1.75f;
-        float brimH = 4.0f;
-        float crownW = head.r * 1.08f;
-        float crownH = std::max(10.0f, head.r * 0.85f);
-        float brimY = head.y - head.r - 2.2f;
+        float brimW = hr * 1.75f;
+        float brimH = 3.8f;
+        float crownW = hr * 1.06f;
+        float crownH = std::max(9.5f, hr * 0.85f);
 
         SolidBrush hatBlack(Color(alpha, 28, 30, 38));
-        g.FillRectangle(&hatBlack, head.x - crownW * 0.5f, brimY - crownH, crownW, crownH + 1.0f);
-        g.FillRectangle(&scarfRed, head.x - crownW * 0.5f, brimY - 3.2f, crownW, 3.0f);
-        g.FillRectangle(&hatBlack, head.x - brimW * 0.5f, brimY, brimW, brimH);
+        g.FillRectangle(&hatBlack, -crownW * 0.5f, -crownH, crownW, crownH + 1.0f);
+        g.FillRectangle(&scarfRed, -crownW * 0.5f, -3.2f, crownW, 3.0f);
+        g.FillRectangle(&hatBlack, -brimW * 0.5f, 0.0f, brimW, brimH);
+        g.Restore(st);
+    }
+
+    // Smooth billowing snow-mound slump + fading accessories for 4th-ball / taskbar collapse
+    void DrawSnowmanCollapse(Graphics& g, const SnowmanCollapse& col) {
+        float t = std::clamp(col.elapsed / col.duration, 0.0f, 1.0f);
+        float slump = EaseOutCubic(t);
+        SolidBrush snow(Color(255, SNOW_R, SNOW_G, SNOW_B));
+        constexpr int N = 72;
+        float h[N], tmp[N];
+        float span = col.moundHalfWidth;
+        for (int i = 0; i < N; ++i) {
+            float x = col.baseX - span + 2.0f * span * static_cast<float>(i) / (N - 1);
+            float start = 0.0f; // Top edge of the snowman at this x
+            for (const auto& cb : col.balls) {
+                float d = x - cb.startX;
+                if (std::abs(d) < cb.r) {
+                    start = std::max(start, col.baseY - cb.startY + std::sqrt(cb.r * cb.r - d * d));
+                }
+            }
+            h[i] = start;
+        }
+        for (int pass = 0; pass < 3; ++pass) {
+            for (int i = 0; i < N; ++i) {
+                tmp[i] = 0.25f * h[std::max(0, i - 1)] + 0.5f * h[i] + 0.25f * h[std::min(N - 1, i + 1)];
+            }
+            std::copy(tmp, tmp + N, h);
+        }
+
+        float sigma = col.moundHalfWidth / 3.0f;
+        polyBuf_.clear();
+        polyBuf_.push_back({ col.baseX - span, col.baseY + 1.0f });
+        for (int i = 0; i < N; ++i) {
+            float dx = -span + 2.0f * span * static_cast<float>(i) / (N - 1);
+            float bell = col.moundMaxHeight * std::exp(-0.5f * (dx / sigma) * (dx / sigma));
+            float height = h[i] + (bell - h[i]) * slump;
+            polyBuf_.push_back({ col.baseX + dx, col.baseY + 1.0f - height });
+        }
+        polyBuf_.push_back({ col.baseX + span, col.baseY + 1.0f });
+        g.FillPolygon(&snow, polyBuf_.data(), static_cast<INT>(polyBuf_.size()));
+
+        // 3. Scarf, hat, eyes & carrot sinking gently down inside the mound and fading out
+        float accFade = 1.0f - SmoothStep((t - 0.08f) / 0.44f);
+        if (accFade > 0.02f && (col.hadFace || col.hadScarfHat)) {
+            float sinkY = col.accStartY + (col.baseY - col.accR * 0.6f - col.accStartY) * slump;
+            float driftX = col.accStartX + col.tiltDir * 8.0f * slump;
+            GraphicsState st = g.Save();
+            g.TranslateTransform(driftX, sinkY);
+            g.RotateTransform(col.tiltDir * 24.0f * slump);
+            g.TranslateTransform(-driftX, -sinkY);
+
+            if (col.hadScarfHat) {
+                DrawSnowmanScarfAndHat(g, driftX, sinkY, col.accR, col.accR * 1.1f, col.lookX, accFade);
+            }
+            if (col.hadFace) {
+                DrawSnowmanFace(g, driftX, sinkY, col.accR, col.lookX, col.lookY, accFade);
+            }
+            g.Restore(st);
+        }
     }
 
     void RenderFrame() {
@@ -2341,8 +2762,8 @@ private:
 
             BYTE snowAlpha = (meltingActive_ && maxH < 3.5f)
                 ? static_cast<BYTE>(244.0f * std::clamp(maxH / 3.5f, 0.0f, 1.0f))
-                : 244;
-            SolidBrush snowBr(Color(snowAlpha, 246, 251, 255));
+                : 255;
+            SolidBrush snowBr(Color(snowAlpha, SNOW_R, SNOW_G, SNOW_B));
 
             float yBase = s.rect.Top();
             float x0 = s.rect.Left();
@@ -2357,7 +2778,9 @@ private:
 
                     while (i < n && s.heights[i] > 0.15f) {
                         float midLX = (static_cast<float>(i) + 0.5f) * BUCKET_W;
-                        polyBuf_.push_back({ x0 + midLX, yBase + CornerDropAt(s, midLX) - s.heights[i] });
+                        polyBuf_.push_back({ x0 + midLX, yBase + CornerDropAt(s, midLX) -
+                            (0.25f * s.heights[i > 0 ? i - 1 : i] + 0.5f * s.heights[i] +
+                             0.25f * s.heights[i + 1 < n ? i + 1 : i]) });
                         ++i;
                     }
 
@@ -2388,50 +2811,68 @@ private:
         // 3. Red snowplows
         for (const auto& pl : plows_) DrawRedPlow(g, pl);
 
-        // 4. Snowballs & complete 2-ball snowmen
+        // 4. Smoothly collapsing snowmen (mounds + fading accessories)
+        if (!collapses_.empty()) {
+            g.SetSmoothingMode(SmoothingModeAntiAlias);
+            for (const auto& col : collapses_) DrawSnowmanCollapse(g, col);
+            g.SetSmoothingMode(SmoothingModeNone);
+        }
+
+        // 5. Snowballs & 2-ball / 3-ball snowmen
         if (!snowballs_.empty()) {
             g.SetSmoothingMode(SmoothingModeAntiAlias);
 
-            for (const auto& b : snowballs_) {
-                if (b.collapsing || b.stackedOnId >= 0) continue;
-                int childIdx = FindStackedChildIndex(b.id);
-                if (childIdx >= 0 && snowballs_[childIdx].snowmanReveal > 0.02f) {
-                    BYTE alpha = static_cast<BYTE>(255.0f * snowballs_[childIdx].snowmanReveal);
-                    DrawSnowmanStickArms(g, b, alpha);
-                }
-            }
-
-            for (int pass = 0; pass < 2; ++pass) {
-                for (const auto& b : snowballs_) {
-                    bool isHead = (b.stackedOnId >= 0);
-                    if ((pass == 0 && isHead) || (pass == 1 && !isHead)) continue;
-                    float fade = (b.r < 6.0f) ? std::clamp((b.r - 2.0f) / 4.0f, 0.0f, 1.0f) : 1.0f;
-                    Pen ballRim(Color(static_cast<BYTE>(225.0f * fade), 180, 212, 238), 1.4f);
-                    SolidBrush ballFill(Color(static_cast<BYTE>(250.0f * fade), 249, 253, 255));
-                    g.FillEllipse(&ballFill, b.x - b.r, b.y - b.r, b.r * 2.0f, b.r * 2.0f);
-                    g.DrawEllipse(&ballRim, b.x - b.r, b.y - b.r, b.r * 2.0f, b.r * 2.0f);
-                }
-            }
-
+            // Pass A: Stick branch arms (drawn behind the torso sphere rim, with occasional wave)
             for (const auto& head : snowballs_) {
-                if (head.collapsing || head.stackedOnId < 0 || head.snowmanReveal <= 0.02f) continue;
-                int bodyIdx = FindBallIndexById(head.stackedOnId);
-                if (bodyIdx < 0) continue;
-                BYTE alpha = static_cast<BYTE>(255.0f * head.snowmanReveal);
-                DrawSnowmanAccessories(g, head, snowballs_[bodyIdx], alpha);
+                if (head.stackedOnId < 0 || head.faceReveal <= 0.02f) continue;
+                if (FindStackedChildIndex(head.id) >= 0) continue; // Only current top head controls arms
+                int torsoIdx = FindBallIndexById(head.stackedOnId);
+                if (torsoIdx >= 0) {
+                    DrawSnowmanStickArms(g, snowballs_[torsoIdx], head.faceReveal, head.waveTimer, head.waveSide);
+                }
+            }
+
+            // Pass B: Snowball spheres in level order (base -> middle -> top)
+            for (int lvl = 0; lvl <= 2; ++lvl) {
+                for (const auto& b : snowballs_) {
+                    if (b.stackLevel != lvl) continue;
+                    DrawSnowballSphere(g, b);
+                }
+            }
+
+            // Pass C: Smoothly fading-out old face on a promoted middle ball (2 -> 3 ball transition)
+            for (const auto& b : snowballs_) {
+                if (b.oldFaceFade > 0.02f) {
+                    DrawSnowmanFace(g, b.x, b.y, b.r, b.lookX, b.lookY, b.oldFaceFade);
+                }
+            }
+
+            // Pass D: Active snowman faces (2-ball & 3-ball) + scarf & top hat (3-ball only)
+            for (const auto& head : snowballs_) {
+                if (head.stackedOnId < 0 || head.faceReveal <= 0.02f) continue;
+                if (FindStackedChildIndex(head.id) >= 0) continue;
+                int torsoIdx = FindBallIndexById(head.stackedOnId);
+                if (torsoIdx < 0) continue;
+
+                // 3-ball scarf & hat
+                if (head.stackLevel >= 2 && head.scarfHatReveal > 0.02f) {
+                    DrawSnowmanScarfAndHat(g, head.x, head.y, head.r, snowballs_[torsoIdx].r, head.lookX, head.scarfHatReveal);
+                }
+                // Eyes & cursor-tracking carrot nose (both 2-ball & 3-ball)
+                DrawSnowmanFace(g, head.x, head.y, head.r, head.lookX, head.lookY, head.faceReveal);
             }
 
             g.SetSmoothingMode(SmoothingModeNone);
         }
 
-        // 5. Snowdust particles
+        // 6. Snowdust particles
         for (const auto& d : dust_) {
             BYTE alpha = static_cast<BYTE>(235.0f * std::max(0.0f, d.life / d.maxLife));
             SolidBrush dbr(d.icyTint ? Color(alpha, 208, 232, 252) : Color(alpha, 252, 254, 255));
             g.FillEllipse(&dbr, d.x - d.r, d.y - d.r, d.r * 2.0f, d.r * 2.0f);
         }
 
-        // 6. Clip snowfall & Santa out of actively focused windowed apps
+        // 7. Clip snowfall & Santa out of actively focused windowed apps
         if (hasActiveWindowClip_) {
             RectF excl(activeWindowClip_.x, activeWindowClip_.y, activeWindowClip_.w, activeWindowClip_.h);
             g.SetClip(excl, CombineModeExclude);
@@ -2465,57 +2906,73 @@ private:
         ReleaseDC(nullptr, screenDC);
     }
 
-    // --- Mouse Interaction ---
+    // --- Mouse Interaction (Smooth Roll-and-Grow + Drag/Stack) ---
+    void DetachBallFromStack(int idx) {
+        if (idx < 0 || idx >= static_cast<int>(snowballs_.size())) return;
+        auto& b = snowballs_[idx];
+        int childIdx = FindStackedChildIndex(b.id);
+        b.stackedOnId = -1;
+        b.stackLevel = 0;
+        b.aligning = false;
+        b.faceReveal = 0.0f;
+        b.scarfHatReveal = 0.0f;
+        b.oldFaceFade = 0.0f;
+        b.waveTimer = 0.0f;
+        if (childIdx >= 0) {
+            auto& c = snowballs_[childIdx];
+            c.stackedOnId = -1;
+            c.stackLevel = 0;
+            c.aligning = false;
+            c.faceReveal = 0.0f;
+            c.scarfHatReveal = 0.0f;
+            c.oldFaceFade = 0.0f;
+            c.waveTimer = 0.0f;
+            c.resting = false;
+            c.restingHwnd = nullptr;
+            c.fellFromWindow = false;
+        }
+    }
+
     void OnLButtonDown(int x, int y) {
         float mx = static_cast<float>(x), my = static_cast<float>(y);
         lastMouse_ = { x, y };
         mouseVx_ = mouseVy_ = 0.0f;
 
+        // 1. Grab an existing snowball (can be lifted to stack or rolled along snow to grow bigger!)
         for (int i = static_cast<int>(snowballs_.size()) - 1; i >= 0; --i) {
             auto& b = snowballs_[i];
-            if (b.collapsing) continue;
             if (std::hypot(mx - b.x, my - b.y) <= b.r + 7.0f) {
+                DetachBallFromStack(i);
                 b.grabbed = true;
                 b.resting = false;
                 b.restingHwnd = nullptr;
                 b.fellFromWindow = false;
-                b.stackLevel = 0;
-                b.stackedOnId = -1;
-                b.aligning = false;
-                b.snowmanReveal = 0.0f;
-                int childIdx = FindStackedChildIndex(b.id);
-                if (childIdx >= 0) {
-                    auto& c = snowballs_[childIdx];
-                    c.stackedOnId = -1;
-                    c.stackLevel = 0;
-                    c.aligning = false;
-                    c.snowmanReveal = 0.0f;
-                    c.resting = false;
-                    c.restingHwnd = nullptr;
-                    c.fellFromWindow = false;
-                }
+                b.rollingOnSnow = false;
                 draggedBallId_ = b.id;
                 SetCapture(hwnd_);
                 return;
             }
         }
 
+        // 2. Scoop a starter snowball right onto the snowbank (drag sideways to roll & grow!)
         for (auto& [_, s] : surfaces_) {
             if (mx >= s.rect.Left() && mx <= s.rect.Right() &&
                 my >= s.rect.Top() - MAX_SNOW_H - 8.0f && my <= s.rect.Top() + 10.0f) {
                 int idx = static_cast<int>((mx - s.rect.Left()) / BUCKET_W);
-                if (idx >= 0 && idx < static_cast<int>(s.heights.size()) && s.heights[idx] >= 4.0f) {
-                    float scooped = 0.0f;
-                    for (int k = std::max(0, idx - 5); k <= std::min(static_cast<int>(s.heights.size()) - 1, idx + 5); ++k) {
-                        float take = std::min(s.heights[k], 12.0f);
-                        s.heights[k] -= take;
-                        scooped += take;
+                if (idx >= 0 && idx < static_cast<int>(s.heights.size()) && s.heights[idx] >= 3.0f) {
+                    for (int k = std::max(0, idx - 2); k <= std::min(static_cast<int>(s.heights.size()) - 1, idx + 2); ++k) {
+                        s.heights[k] = std::max(0.0f, s.heights[k] - 3.5f);
                     }
                     Snowball b;
                     b.id = nextBallId_++;
-                    b.x = mx; b.y = my;
-                    b.r = std::clamp(10.0f + scooped * 0.11f, 11.0f, 22.0f);
+                    b.r = MIN_ROLL_RADIUS;
+                    b.targetR = MIN_ROLL_RADIUS + 1.0f;
+                    b.x = mx;
+                    b.y = s.rect.Top() - b.r;
                     b.grabbed = true;
+                    b.rollingOnSnow = true;
+                    b.restingHwnd = s.hwnd;
+                    b.squash = -0.14f;
                     snowballs_.push_back(b);
                     draggedBallId_ = b.id;
                     SetCapture(hwnd_);
@@ -2524,10 +2981,14 @@ private:
             }
         }
 
+        // 3. Shift+Click anywhere spawns a ready-to-stack snowball
         if (GetAsyncKeyState(VK_SHIFT) & 0x8000) {
             Snowball b;
             b.id = nextBallId_++;
-            b.x = mx; b.y = my; b.r = 15.0f; b.grabbed = true;
+            b.x = mx; b.y = my;
+            b.r = 14.5f;
+            b.targetR = 14.5f;
+            b.grabbed = true;
             snowballs_.push_back(b);
             draggedBallId_ = b.id;
             SetCapture(hwnd_);
@@ -2537,12 +2998,81 @@ private:
     void OnMouseMove(int x, int y) {
         int idx = FindBallIndexById(draggedBallId_);
         if (idx < 0) return;
-        float dx = static_cast<float>(x - lastMouse_.x);
-        float dy = static_cast<float>(y - lastMouse_.y);
+
+        auto& b = snowballs_[idx];
+        lastMoveTick_ = GetTickCount64();
+        float mx = static_cast<float>(x);
+        float my = static_cast<float>(y);
+        float dx = mx - static_cast<float>(lastMouse_.x);
+        float dy = my - static_cast<float>(lastMouse_.y);
         mouseVx_ = mouseVx_ * 0.45f + dx * 28.0f;
         mouseVy_ = mouseVy_ * 0.45f + dy * 28.0f;
-        snowballs_[idx].x = static_cast<float>(x);
-        snowballs_[idx].y = static_cast<float>(y);
+
+        // Check if dragging horizontally along a snowbank -> roll smoothly and grow bigger!
+        WindowSurface* rollSurf = nullptr;
+        for (HWND h : zOrder_) {
+            auto sit = surfaces_.find(h);
+            if (sit == surfaces_.end()) continue;
+            auto& s = sit->second;
+            if (mx >= s.rect.Left() && mx <= s.rect.Right()) {
+                float liftMargin = b.rollingOnSnow ? (b.r + 22.0f) : (b.r + 8.0f);
+                if (my >= s.rect.Top() - liftMargin && my <= s.rect.Top() + 14.0f) {
+                    rollSurf = &s;
+                    break;
+                }
+            }
+        }
+
+        if (rollSurf != nullptr) {
+            b.rollingOnSnow = true;
+            b.x = mx;
+            b.y = rollSurf->rect.Top() - b.r;
+            b.restingHwnd = rollSurf->hwnd;
+
+            float absDx = std::abs(dx);
+            if (absDx > 0.25f) {
+                b.rollAngle += dx / std::max(6.0f, b.r);
+
+                // Collect snow along the surface under the rolling snowball
+                int bIdx = static_cast<int>((b.x - rollSurf->rect.Left()) / BUCKET_W);
+                float gathered = 0.0f;
+                for (int k = std::max(0, bIdx - 2); k <= std::min(static_cast<int>(rollSurf->heights.size()) - 1, bIdx + 2); ++k) {
+                    if (rollSurf->heights[k] > 0.4f) {
+                        float take = std::min(rollSurf->heights[k], absDx * 0.10f);
+                        rollSurf->heights[k] -= take;
+                        gathered += take;
+                    }
+                }
+
+                // Smoothly grow snowball as it rolls across snow (even on thin frost it still packs gradually)
+                if (gathered > 0.01f && b.targetR < MAX_ROLL_RADIUS) {
+                    float growth = std::min(0.85f, absDx * 0.055f + gathered * 0.08f);
+                    b.targetR = std::min(MAX_ROLL_RADIUS, b.targetR + growth);
+                }
+
+                // Tiny rolling snow dust puffs trailing behind the bottom of the snowball
+                b.rollDustAccum += absDx;
+                if (b.rollDustAccum >= 14.0f && dust_.size() < 280) {
+                    b.rollDustAccum = 0.0f;
+                    float dirSign = (dx >= 0.0f) ? 1.0f : -1.0f;
+                    float life = RandRange(0.28f, 0.55f);
+                    dust_.push_back({
+                        b.x - dirSign * b.r * 0.55f,
+                        rollSurf->rect.Top() - RandRange(1.0f, 3.5f),
+                        -dirSign * RandRange(15.0f, 45.0f),
+                        -RandRange(20.0f, 55.0f),
+                        RandRange(1.2f, 2.3f),
+                        life, life, false
+                    });
+                }
+            }
+        } else {
+            b.rollingOnSnow = false;
+            b.restingHwnd = nullptr;
+            b.x = mx;
+            b.rollAngle += dx * 0.03f;
+        }
+
         lastMouse_ = { x, y };
     }
 
@@ -2551,8 +3081,16 @@ private:
         if (idx >= 0) {
             auto& b = snowballs_[idx];
             b.grabbed = false;
-            b.vx = std::clamp(mouseVx_, -1050.0f, 1050.0f);
-            b.vy = std::clamp(mouseVy_, -1050.0f, 1050.0f);
+            if (GetTickCount64() - lastMoveTick_ > 80) mouseVx_ = mouseVy_ = 0.0f; // Held still: no throw
+            if (b.rollingOnSnow) {
+                b.rollingOnSnow = false;
+                b.vx = std::clamp(mouseVx_ * 0.35f, -220.0f, 220.0f);
+                b.vy = 0.0f;
+                b.resting = true;
+            } else {
+                b.vx = std::clamp(mouseVx_, -1050.0f, 1050.0f);
+                b.vy = std::clamp(mouseVy_, -1050.0f, 1050.0f);
+            }
         }
         draggedBallId_ = -1;
         ReleaseCapture();
@@ -2660,6 +3198,9 @@ private:
             return 0;
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
+        case WM_SETCURSOR:
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
         case WM_LBUTTONDOWN:
             OnLButtonDown(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
             return 0;
